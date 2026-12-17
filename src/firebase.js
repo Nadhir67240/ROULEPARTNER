@@ -211,13 +211,37 @@ export async function reloadUser() {
 
 // --- Courses ---
 export function listenRides(callback, maxCount = 200) {
-  // Limite volontaire : au-delà de ~200 chauffeurs actifs postant plusieurs
-  // courses par jour, charger tout l'historique ralentirait l'appli inutilement.
-  const q = query(ridesCol, orderBy("createdAt", "desc"), limit(maxCount));
-  return onSnapshot(q, (snap) => {
-    const rides = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    callback(rides);
+  // Deux écoutes fusionnées :
+  // - les 200 dernières courses (limite volontaire : charger tout l'historique de tout le
+  //   monde ralentirait l'appli et coûterait cher en lectures) ;
+  // - TOUTES les courses encore ouvertes (disponibles ou en attente), sans limite : avec
+  //   beaucoup de chauffeurs, une course publiée tôt pour l'après-midi pouvait sortir des
+  //   200 dernières et disparaître du tableau alors qu'elle était toujours à prendre.
+  let recent = [];
+  let open = [];
+  let recentReady = false;
+  let openReady = false;
+  const emit = () => {
+    if (!recentReady || !openReady) return; // pas de premier affichage à moitié chargé
+    const byId = new Map();
+    [...recent, ...open].forEach((r) => byId.set(r.id, r));
+    callback([...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+  };
+  const toRides = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const unsubRecent = onSnapshot(query(ridesCol, orderBy("createdAt", "desc"), limit(maxCount)), (snap) => {
+    recent = toRides(snap);
+    recentReady = true;
+    emit();
   });
+  const unsubOpen = onSnapshot(query(ridesCol, where("status", "in", ["disponible", "en_attente"])), (snap) => {
+    open = toRides(snap);
+    openReady = true;
+    emit();
+  });
+  return () => {
+    unsubRecent();
+    unsubOpen();
+  };
 }
 
 // Toutes les courses d'un chauffeur (postées OU prises), sans la limite de 200 de
@@ -448,8 +472,14 @@ async function claimRideTx(ref, driverName) {
 }
 
 // --- Positions des chauffeurs ---
-export function listenPositions(callback) {
-  return onSnapshot(positionsCol, (snap) => {
+// Chaque position écrite est renvoyée à tous ceux qui écoutent : si tous les téléphones
+// écoutaient en permanence toutes les positions, le coût grimperait comme le carré du
+// nombre de chauffeurs. L'appli n'écoute donc que quand c'est utile (carte, choix des
+// chauffeurs à qui envoyer, administration) et, sauf pour l'admin, seulement les
+// chauffeurs en service (position de moins de freshMs ms).
+export function listenPositions(callback, { freshMs = null } = {}) {
+  const q = freshMs ? query(positionsCol, where("updatedAt", ">=", Date.now() - freshMs)) : positionsCol;
+  return onSnapshot(q, (snap) => {
     const positions = {};
     snap.docs.forEach((d) => {
       positions[d.id] = d.data();

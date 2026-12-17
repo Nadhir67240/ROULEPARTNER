@@ -22,27 +22,18 @@ export function trajetLabel(id) {
 // peuvent prendre la course. Passé ce délai, elle s'ouvre à tout le monde.
 export const PRIORITY_WINDOW_MS = 30 * 1000;
 
-// Rayon autour de la prise en charge à l'intérieur duquel un chauffeur est prioritaire —
-// doit rester identique à PRIORITY_RADIUS_KM dans functions/index.js, qui fait foi pour
-// l'attribution réelle (règles de sécurité Firestore). Cette valeur ne sert ici qu'à
-// afficher l'alerte de priorité et verrouiller "Je la prends" instantanément dès l'arrivée
-// de la course, avant que le serveur n'ait eu le temps d'écrire sa propre liste sur le
-// document (voir r.priorityDrivers, qui prend le relais dès qu'il existe et fait foi).
-export const PRIORITY_RADIUS_KM = 1.0;
-
 // Une position n'est prise en compte que si elle est récente — même règle que côté serveur.
+// (Le rayon et le nombre de chauffeurs prioritaires ne vivent plus que dans functions/index.js :
+// l'appli s'appuie sur la liste priorityDrivers écrite par le serveur sur chaque course.)
 export const POSITION_FRESH_MS = 15 * 60 * 1000;
 
-// Rythme d'envoi de la position GPS. Chaque écriture dans "positions" est relue par tous
-// les téléphones connectés (coût Firestore = écritures × chauffeurs en ligne) : on envoie
+// Rythme d'envoi de la position GPS. Chaque écriture dans "positions" est relue par ceux
+// qui regardent la carte ou choisissent à qui envoyer une course, et par le serveur : on envoie
 // au plus une position toutes les 30 s, et seulement si le chauffeur a bougé de 100 m,
 // sinon une par minute pour rester "frais". Largement assez pour la priorité (1 km).
 export const POSITION_WRITE_MIN_MS = 30 * 1000;
 export const POSITION_WRITE_MAX_MS = 60 * 1000;
 export const POSITION_WRITE_MIN_KM = 0.1;
-
-// Nombre maximum de chauffeurs prioritaires simultanés.
-export const PRIORITY_MAX_DRIVERS = 3;
 
 // Vitesse moyenne estimée pour convertir une distance à vol d'oiseau en temps de trajet.
 // Approximation, pas un vrai calcul d'itinéraire routier.

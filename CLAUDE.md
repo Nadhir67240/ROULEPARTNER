@@ -61,14 +61,24 @@ rules against the emulators (`firebase emulators:start --config firebase.sim.jso
 auth,firestore --project demo-roulepartner`). Rule changes must stay in sync with the ride
 writes in `src/firebase.js` / `src/App.jsx` (e.g. `pendingAt` server timestamp on claims).
 
-**Priority dispatch logic is duplicated** between the client and the Cloud Function and must
-stay in sync manually:
-- `src/App.jsx`: `PRIORITY_WINDOW_MS`, `PRIORITY_TIE_KM`, `PRIORITY_MAX_DRIVERS`,
-  `computePriorityDrivers()` — used for the in-app "priority" UI/sound alert.
-- `functions/index.js`: `PRIORITY_WINDOW_MS`, `PRIORITY_RADIUS_KM`, `PRIORITY_MAX_DRIVERS`,
-  `computePriorityDrivers()` — used for push notifications (`notifyNewRide`), which fires on
-  ride creation, waits out the priority window server-side, then re-checks the ride is still
-  `disponible` before opening the notification to everyone else.
+**Priority dispatch is computed server-side only** (since 2026-12-17):
+`functions/index.js` (`PRIORITY_RADIUS_KM`, `PRIORITY_MAX_DRIVERS`, `computePriorityDrivers()`,
+`loadPositions()` reading only on-duty positions) writes `priorityDrivers` / `priorityUntil` on
+the ride in `notifyNewRide`, sends the pushes, waits out the window, then re-checks the ride is
+still `disponible` before notifying everyone else. The client has no priority computation: it
+waits for `ride.priorityDrivers` (≈1 s) before choosing the full-screen priority alert vs. a plain
+notification (`announceNewRide` / `awaitingPriorityRef` in `App.jsx`, 15 s fallback), and greys
+"Je la prends" meanwhile. Only `PRIORITY_WINDOW_MS` and `POSITION_FRESH_MS` are still duplicated
+in `src/lib/constants.js` and must match the server.
+
+**Scaling constraints (target: 1000+ drivers).** Clients must not keep a permanent listener on
+every driver's position (cost grows with drivers²): `listenPositions` is mounted only when needed
+(`needPositions` in `App.jsx`: map tab, "Envoyer à" picker, admin), and non-admins only get
+on-duty positions (`freshMs`). The driver's own position is local state (`myPosition`), not read
+back from Firestore. `listenRides` merges the 200 latest rides with *all* open ones
+(`disponible`/`en_attente`), so open rides never drop off the board.
+`scripts/test-montee-en-charge.mjs` tests this against the emulators (`--only
+auth,firestore,functions`).
 
 The admin user is identified by a hardcoded `ADMIN_EMAIL` constant duplicated in
 `src/App.jsx`, `functions/index.js`, and referenced in a comment in `src/firebase.js`. If it

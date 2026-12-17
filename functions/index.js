@@ -49,9 +49,9 @@ function ridePickupCoords(ride) {
   return null;
 }
 
-// Même règle que côté appli : les chauffeurs situés à moins de
-// PRIORITY_RADIUS_KM de la prise en charge, les plus proches d'abord, plafonné
-// à 3. Si personne n'est dans le rayon, la liste est vide et la course part
+// Seul calcul de priorité (l'appli lit le résultat, ride.priorityDrivers) : les
+// chauffeurs situés à moins de PRIORITY_RADIUS_KM de la prise en charge, les plus
+// proches d'abord, plafonné à 3. Si personne n'est dans le rayon, la liste est vide et la course part
 // tout de suite à tout le monde.
 function computePriorityDrivers(ride, positions) {
   const origin = ridePickupCoords(ride);
@@ -68,8 +68,10 @@ function computePriorityDrivers(ride, positions) {
   return candidates.slice(0, PRIORITY_MAX_DRIVERS);
 }
 
+// Seulement les chauffeurs en service : relire toutes les positions (y compris celles des
+// chauffeurs partis depuis des heures) à chaque course coûterait une lecture par inscrit.
 async function loadPositions() {
-  const snap = await db.collection("positions").get();
+  const snap = await db.collection("positions").where("updatedAt", ">=", Date.now() - POSITION_FRESH_MS).get();
   const positions = {};
   snap.forEach((d) => {
     positions[d.id] = d.data();
@@ -686,7 +688,8 @@ async function fetchJson(url, options, timeoutMs) {
 
 async function orsDistanceKm(from, to) {
   const data = await fetchJson(
-    `https://api.openrouteservice.org/v2/directions/driving-car?start=${from.lng},${from.lat}&end=${to.lng},${to.lat}`,
+    // api.openrouteservice.org a fermé le 2026-11-24 (HTTP 410) : remplacé par api.heigit.org.
+    `https://api.heigit.org/openrouteservice/v2/directions/driving-car?start=${from.lng},${from.lat}&end=${to.lng},${to.lat}`,
     { headers: { Authorization: ORS_API_KEY.value() } },
     8000
   );

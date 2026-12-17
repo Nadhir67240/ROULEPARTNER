@@ -25,7 +25,7 @@ import { formatPostedAt, dateKey, todayKey, timePlusMinutes, formatRideDate, FRE
 import { unlockAudio, vibrate, playAlertSound, notifyNewRide, notifyPriorityRide, notifyClaimRequest, notifyRideReleased, notifyStatusChange, notifyRideModified, notifyNewMessage, notifyAssignedRide, notifyAssignRefused } from "./lib/alerts";
 import { loadRideDraft, saveRideDraft, clearRideDraft, loadRecentAddresses, saveRecentAddress, toggleAddressPinned, RECENT_ADDRESSES_SHOWN } from "./lib/storage";
 import { localAddressMatches, dropDuplicateResults } from "./lib/addressShortcuts";
-import { computePriorityDrivers, distanceKm, ridePickupCoords, wazeUrl, googleMapsUrl, cardLocality, shortAddress, isMedicalPoi, fetchBanSuggestions, interleaveResults, rankAddressResults, suggestionDistanceLabel } from "./lib/geo";
+import { distanceKm, ridePickupCoords, wazeUrl, googleMapsUrl, cardLocality, shortAddress, isMedicalPoi, fetchBanSuggestions, interleaveResults, rankAddressResults, suggestionDistanceLabel } from "./lib/geo";
 import { compressPhoto, openPdfDocument } from "./lib/files";
 import { AuthSplash, AuthBackdrop, AuthVehicleStrip } from "./components/AuthScreens";
 import { styles } from "./styles";
@@ -217,7 +217,8 @@ export default function App() {
   const [groupEdit, setGroupEdit] = useState(null);
   const [groupSearch, setGroupSearch] = useState("");
   const [myRides, setMyRides] = useState([]); // historique complet du chauffeur (listenMyRides)
-  const [positions, setPositions] = useState({});
+  const [positions, setPositions] = useState({}); // autres chauffeurs, seulement quand utile (needPositions)
+  const [myPosition, setMyPosition] = useState(null); // ma dernière position partagée (GPS local)
   const [profiles, setProfiles] = useState({});
   const [phoneInput, setPhoneInput] = useState("");
   const [chatRideId, setChatRideId] = useState(null);
@@ -674,11 +675,23 @@ export default function App() {
   const step3EnteredAtRef = useRef(0);
   const wizBodyRef = useRef(null);
   const knownRideIds = useRef(new Map()); // id -> dernier statut connu
-  // L'écouteur Firestore est monté une seule fois : il ne "voit" pas les mises à
-  // jour d'état React. On garde donc les positions dans un ref pour pouvoir
-  // calculer la priorité au moment exact où une course arrive.
-  const positionsRef = useRef(positions);
+  // Courses toutes neuves dont le serveur n'a pas encore écrit la liste des prioritaires.
+  const awaitingPriorityRef = useRef(new Map()); // id -> course
   const [priorityAlert, setPriorityAlert] = useState(null); // { ride, shared }
+  // Nouvelle course d'un collègue, une fois connue la liste des prioritaires du serveur :
+  // alerte plein écran si j'en fais partie (où que je sois dans l'appli, la course
+  // s'affiche par-dessus), sinon simple notification.
+  const announceNewRide = (r) => {
+    const prio = r.priorityDrivers || [];
+    if (prio.includes(driverName)) {
+      notifyPriorityRide(r, prio.length > 1);
+      vibrate("priority");
+      setPriorityAlert({ ride: r, shared: prio.length > 1 });
+    } else {
+      notifyNewRide(r);
+      vibrate(r.urgent ? "urgent" : "normal");
+    }
+  };
   const [claimAlert, setClaimAlert] = useState(null); // { ride } — un chauffeur veut prendre une course que j'ai postée
   const [releaseAlert, setReleaseAlert] = useState(null); // { ride, takenByName } — un chauffeur a relâché une course que j'ai postée
   const knownMessageIds = useRef(new Set());
@@ -700,7 +713,7 @@ export default function App() {
     }
     // Si le chauffeur est "en service" (position connue), on cherche en priorité
     // autour de lui plutôt qu'autour d'une zone fixe — plus pertinent au quotidien.
-    const here = positions[driverName] || null;
+    const here = myPosition;
     const viewbox = here
       ? `${here.lng - 0.6},${here.lat + 0.6},${here.lng + 0.6},${here.lat - 0.6}`
       : ALSACE_VIEWBOX;
@@ -736,7 +749,7 @@ export default function App() {
   const suggestionListFor = (field) => {
     const value = field === "depart" ? form.depart : form.arrivee;
     if (!value.trim()) return recentAddresses.slice(0, RECENT_ADDRESSES_SHOWN);
-    const local = localAddressMatches(value, recentAddresses, positions[driverName] || null);
+    const local = localAddressMatches(value, recentAddresses, myPosition);
     if (value.trim().length < 3) return local;
     return [...local, ...dropDuplicateResults(field === "depart" ? departSuggestions : arriveeSuggestions, local)];
   };
@@ -853,7 +866,7 @@ export default function App() {
     const list = suggestionListFor(field);
     const searching = searchingAddress && value.trim().length >= 3;
     if (list.length === 0 && !searching) return null;
-    const here = positions[driverName];
+    const here = myPosition;
     const headerStyle = { ...styles.suggestionItem, color: "var(--text-faint)", cursor: "default", minHeight: "auto", padding: "8px 14px", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5 };
     return (
       <div style={styles.suggestionBox}>
@@ -1038,20 +1051,25 @@ export default function App() {
             if (filterRef.current !== "dispo") setNewRidesBadge((n) => n + 1);
           } else if (isNew && r.status === "disponible" && r.postedBy !== driverName) {
             playAlertSound(r.urgent);
-            // Suis-je dans le groupe prioritaire sur cette course ?
-            const prio = computePriorityDrivers(r, positionsRef.current);
-            const iAmPriority = prio.some((d) => d.name === driverName);
-            if (iAmPriority) {
-              // Alerte plein écran, où que je sois dans l'appli : je ne suis pas
-              // sorti de mon écran courant, la course s'affiche par-dessus.
-              notifyPriorityRide(r, prio.length > 1);
-              vibrate("priority");
-              setPriorityAlert({ ride: r, shared: prio.length > 1 });
-            } else {
-              notifyNewRide(r);
-              vibrate(r.urgent ? "urgent" : "normal");
+            // Suis-je prioritaire ? C'est le serveur qui le dit (priorityDrivers, écrit
+            // ≈1 s après la publication) : on attend sa liste avant de choisir entre
+            // l'alerte plein écran et la simple notification.
+            if (Array.isArray(r.priorityDrivers)) announceNewRide(r);
+            else {
+              awaitingPriorityRef.current.set(r.id, r);
+              // Serveur lent (démarrage à froid) : au bout de 15 s, simple notification.
+              setTimeout(() => {
+                const pending = awaitingPriorityRef.current.get(r.id);
+                if (!pending) return;
+                awaitingPriorityRef.current.delete(r.id);
+                notifyNewRide(pending);
+                vibrate(pending.urgent ? "urgent" : "normal");
+              }, 15000);
             }
             if (filterRef.current !== "dispo") setNewRidesBadge((n) => n + 1);
+          } else if (!isNew && awaitingPriorityRef.current.has(r.id) && Array.isArray(r.priorityDrivers)) {
+            awaitingPriorityRef.current.delete(r.id);
+            if (r.status === "disponible") announceNewRide(r);
           }
           if (!isNew && prevStatus !== r.status && r.postedBy === driverName) {
             notifyStatusChange(r, r.status);
@@ -1089,10 +1107,6 @@ export default function App() {
       firstLoad.current = false;
       setRides(newRides);
     });
-    const unsubPos = listenPositions((newPositions) => {
-      positionsRef.current = newPositions;
-      setPositions(newPositions);
-    });
     const unsubProfiles = listenProfiles((newProfiles) => {
       if (!firstProfilesLoad.current && isAdmin) {
         Object.keys(newProfiles).forEach((name) => {
@@ -1117,10 +1131,23 @@ export default function App() {
     });
     return () => {
       unsubRides();
-      unsubPos();
       unsubProfiles();
     };
   }, [driverName]);
+
+  // Positions des autres chauffeurs : écoutées seulement quand l'écran en a besoin (carte,
+  // choix des chauffeurs à qui envoyer une course) et, pour l'admin, en permanence (compteur
+  // « en ligne » et administration). Hors admin, seulement les chauffeurs en service.
+  // L'alerte de priorité, elle, s'appuie sur la liste calculée par le serveur
+  // (ride.priorityDrivers) : plus besoin de connaître la position de tout le monde.
+  const needPositions = isAdmin || filter === "carte" || !!driverPicker;
+  useEffect(() => {
+    if (!needPositions) {
+      setPositions({});
+      return undefined;
+    }
+    return listenPositions(setPositions, { freshMs: isAdmin ? null : POSITION_FRESH_MS });
+  }, [needPositions, isAdmin]);
 
   // Liste des courses où je suis impliqué (posteur, preneur, ou en attente) —
   // sert à récupérer tous les messages qui me concernent, tous fils confondus.
@@ -1301,6 +1328,7 @@ export default function App() {
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
       setMyPosStatus("idle");
+      setMyPosition(null);
       localStorage.setItem("rp-sharing-enabled", "0");
       clearDriverPosition(driverName).catch(() => {});
       return;
@@ -1330,6 +1358,7 @@ export default function App() {
         }
         try {
           await setDriverPosition(driverName, coords);
+          setMyPosition(coords);
           lastPosWriteRef.current = { lat: coords.lat, lng: coords.lng, at: coords.updatedAt };
           // Le partage refonctionne : on retire l'éventuel message d'échec affiché plus tôt.
           setError((prev) => (POSITION_SHARE_ERRORS.includes(prev) ? "" : prev));
@@ -1404,7 +1433,7 @@ export default function App() {
     if (!form.depart || !form.arrivee || !form.heure) return;
     if (postingRef.current) return; // double appui : une seule publication
     postingRef.current = true;
-    const myPos = positions[driverName] || null;
+    const myPos = myPosition;
     try {
       if (editingId) {
         // Version la plus récente de la course : elle a pu être acceptée pendant la saisie.
@@ -2076,7 +2105,7 @@ export default function App() {
   // Ne garde que les chauffeurs ayant partagé leur position récemment (15 min) —
   // si un chauffeur arrête de partager ou ferme l'appli, il disparaît de la carte.
   const MAP_STALE_MS = 15 * 60 * 1000;
-  const myPosForMap = positions[driverName] || null;
+  const myPosForMap = myPosition;
   const busyDriverNames = new Set(
     rides.filter((r) => r.status === "en_cours" && r.takenBy).map((r) => r.takenBy)
   );
@@ -2222,16 +2251,15 @@ export default function App() {
   // Chauffeurs prioritaires sur une course. Dès que le serveur a eu le temps d'écrire sa
   // propre liste sur le document (r.priorityDrivers — voir functions/index.js), on s'y fie :
   // c'est elle qui fait foi pour l'attribution réelle (règles de sécurité Firestore). Avant ça
-  // (les toutes premières secondes après la publication, le temps que la Cloud Function se
-  // déclenche), on retombe sur une estimation locale utilisant le même algorithme que le
-  // serveur, pour que l'alerte de priorité et le verrouillage de "Je la prends" réagissent
-  // instantanément sans attendre le serveur — la transaction Firestore garantit de toute façon
-  // qu'un seul chauffeur gagne si plusieurs tapent en même temps.
+  // (≈1 s après la publication), il n'y a plus d'estimation locale : elle obligeait chaque
+  // téléphone à écouter la position de tous les chauffeurs, ce qui coûte trop cher à grande
+  // échelle. "Je la prends" est grisé pendant ce court instant (awaitingServerPriority).
   const priorityDriversFor = (ride) => {
     if (Array.isArray(ride.priorityDrivers)) {
       return ride.priorityDrivers.map((name) => ({ name, dist: null }));
     }
-    return computePriorityDrivers(ride, positions);
+    // Pas encore calculée : "Je la prends" reste grisé (awaitingServerPriority).
+    return [];
   };
 
   // Fin de la fenêtre de priorité : la valeur écrite par le serveur (priorityUntil) fait foi
@@ -2251,7 +2279,7 @@ export default function App() {
     </button>
   );
 
-  const myPos = positions[driverName] || null;
+  const myPos = myPosition;
 
   // Regroupe tous les messages par course pour construire la liste des
   // conversations (dernier message, interlocuteur, nombre de non-lus).

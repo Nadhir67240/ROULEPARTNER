@@ -1,22 +1,3 @@
-import { PRIORITY_RADIUS_KM, POSITION_FRESH_MS, PRIORITY_MAX_DRIVERS } from "./constants";
-
-// Version "pure" du calcul de priorité, utilisable en dehors du rendu (dans
-// l'écouteur Firestore notamment, qui n'a pas accès à l'état React à jour).
-export function computePriorityDrivers(ride, positions) {
-  const origin = ridePickupCoords(ride);
-  if (!origin) return [];
-  const now = Date.now();
-  const candidates = [];
-  Object.entries(positions || {}).forEach(([name, pos]) => {
-    if (name === ride.postedBy) return;
-    if (pos.updatedAt && now - pos.updatedAt > POSITION_FRESH_MS) return;
-    const d = distanceKm(origin, pos);
-    if (d != null && d <= PRIORITY_RADIUS_KM) candidates.push({ name, dist: d });
-  });
-  candidates.sort((a, b) => a.dist - b.dist);
-  return candidates.slice(0, PRIORITY_MAX_DRIVERS);
-}
-
 // Pour l'affichage compact sur la carte : ne garde que la localité (l'adresse
 // complète reste visible dans la fenêtre détaillée, ouverte en cliquant sur la carte).
 export function cardLocality(address) {
