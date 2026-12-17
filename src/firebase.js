@@ -94,6 +94,7 @@ const ridesCol = collection(db, "rides");
 const positionsCol = collection(db, "positions");
 const profilesCol = collection(db, "profiles");
 const messagesCol = collection(db, "messages");
+const annuaireCol = collection(db, "annuaire"); // nom, téléphone, état du compte (tenu par le serveur)
 const licensesCol = collection(db, "licenses");
 const fcmTokensCol = collection(db, "fcmTokens");
 // Groupes de chauffeurs propres à chacun (driverGroups/{nom}) : lisibles par lui seul.
@@ -210,38 +211,40 @@ export async function reloadUser() {
 }
 
 // --- Courses ---
-export function listenRides(callback, maxCount = 200) {
+export function listenRides(callback, { driverName = null, isAdmin = false, maxCount = 200 } = {}) {
   // Deux écoutes fusionnées :
   // - les 200 dernières courses (limite volontaire : charger tout l'historique de tout le
   //   monde ralentirait l'appli et coûterait cher en lectures) ;
   // - TOUTES les courses encore ouvertes (disponibles ou en attente), sans limite : avec
   //   beaucoup de chauffeurs, une course publiée tôt pour l'après-midi pouvait sortir des
   //   200 dernières et disparaître du tableau alors qu'elle était toujours à prendre.
-  let recent = [];
-  let open = [];
-  let recentReady = false;
-  let openReady = false;
+  // Hors admin, seulement les courses ouvertes à tous (visibleTo contient "*"), plus une
+  // 3e écoute pour celles qu'on m'a envoyées à moi (visibleTo contient mon nom) : une course
+  // envoyée à des chauffeurs choisis n'est lisible que par eux (règles Firestore).
+  const OPEN = ["disponible", "en_attente"];
+  const queries = isAdmin
+    ? [query(ridesCol, orderBy("createdAt", "desc"), limit(maxCount)), query(ridesCol, where("status", "in", OPEN))]
+    : [
+      query(ridesCol, where("visibleTo", "array-contains", "*"), orderBy("createdAt", "desc"), limit(maxCount)),
+      query(ridesCol, where("visibleTo", "array-contains", "*"), where("status", "in", OPEN)),
+      query(ridesCol, where("visibleTo", "array-contains", driverName || "?"), orderBy("createdAt", "desc"), limit(maxCount)),
+    ];
+  const parts = queries.map(() => null);
   const emit = () => {
-    if (!recentReady || !openReady) return; // pas de premier affichage à moitié chargé
+    if (parts.some((x) => x === null)) return; // pas de premier affichage à moitié chargé
     const byId = new Map();
-    [...recent, ...open].forEach((r) => byId.set(r.id, r));
+    parts.flat().forEach((r) => byId.set(r.id, r));
     callback([...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
   };
-  const toRides = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  const unsubRecent = onSnapshot(query(ridesCol, orderBy("createdAt", "desc"), limit(maxCount)), (snap) => {
-    recent = toRides(snap);
-    recentReady = true;
+  const unsubs = queries.map((q, i) => onSnapshot(q, (snap) => {
+    parts[i] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     emit();
-  });
-  const unsubOpen = onSnapshot(query(ridesCol, where("status", "in", ["disponible", "en_attente"])), (snap) => {
-    open = toRides(snap);
-    openReady = true;
+  }, (e) => {
+    console.error("listenRides:", e.code || e.message);
+    parts[i] = parts[i] || [];
     emit();
-  });
-  return () => {
-    unsubRecent();
-    unsubOpen();
-  };
+  }));
+  return () => unsubs.forEach((u) => u());
 }
 
 // Toutes les courses d'un chauffeur (postées OU prises), sans la limite de 200 de
@@ -498,14 +501,43 @@ export async function clearDriverPosition(name) {
   await deleteDoc(ref);
 }
 
-export function listenProfiles(callback) {
-  return onSnapshot(profilesCol, (snap) => {
-    const profiles = {};
-    snap.docs.forEach((d) => {
-      profiles[d.id] = d.data();
+// Fiches des chauffeurs. L'admin lit les fiches complètes ; un chauffeur ne lit que
+// l'annuaire public (téléphone, compte banni / supprimé, admin) et SA propre fiche complète
+// (email, licence, commune, société) : les données personnelles des autres ne lui sont
+// jamais envoyées (règles Firestore).
+export function listenProfiles(callback, { driverName = null, isAdmin = false } = {}) {
+  if (isAdmin) {
+    return onSnapshot(profilesCol, (snap) => {
+      const profiles = {};
+      snap.docs.forEach((d) => {
+        profiles[d.id] = d.data();
+      });
+      callback(profiles);
     });
-    callback(profiles);
+  }
+  let annuaire = null;
+  let mine = null;
+  const emit = () => {
+    if (annuaire === null) return;
+    callback(driverName && mine ? { ...annuaire, [driverName]: { ...annuaire[driverName], ...mine } } : annuaire);
+  };
+  const unsubAnnuaire = onSnapshot(annuaireCol, (snap) => {
+    annuaire = {};
+    snap.docs.forEach((d) => {
+      annuaire[d.id] = d.data();
+    });
+    emit();
   });
+  const unsubMine = driverName
+    ? onSnapshot(doc(profilesCol, driverName), (snap) => {
+      mine = snap.exists() ? snap.data() : null;
+      emit();
+    }, () => {})
+    : () => {};
+  return () => {
+    unsubAnnuaire();
+    unsubMine();
+  };
 }
 
 // Les comptes créés avant le 9/10/2026 n'ont souvent pas de fiche (l'inscription la
@@ -550,29 +582,34 @@ export async function setDriverPhone(name, phone) {
   await setDoc(ref, { phone }, { merge: true });
 }
 
-// Chat lié à une course précise, entre le posteur et celui qui l'a prise.
-export function listenMessages(rideId, callback) {
-  const q = query(messagesCol, where("rideId", "==", rideId), orderBy("createdAt", "asc"));
+// Chat lié à une course précise, entre le posteur et celui qui l'a prise. Chaque message
+// porte la liste de ses participants : les règles Firestore ne le laissent lire qu'à eux
+// (et à l'admin). La requête doit donc filtrer sur "participants contient mon nom".
+export function listenMessages(rideId, driverName, callback) {
+  const q = query(messagesCol, where("participants", "array-contains", driverName || "?"),
+    where("rideId", "==", rideId), orderBy("createdAt", "asc"));
   return onSnapshot(q, (snap) => {
     callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-  });
+  }, (e) => console.error("listenMessages:", e.code || e.message));
 }
 
-// Écoute les messages de plusieurs courses à la fois (jusqu'à 30, limite Firestore
-// pour "in") — utilisé pour l'onglet Messages, qui regroupe toutes tes conversations.
-export function listenMessagesForRides(rideIds, callback) {
-  if (!rideIds || rideIds.length === 0) {
+// Tous mes messages, toutes courses confondues (les 300 derniers) — onglet Messages.
+export function listenMyMessages(driverName, callback, maxCount = 300) {
+  if (!driverName) {
     callback([]);
     return () => {};
   }
-  const q = query(messagesCol, where("rideId", "in", rideIds.slice(0, 30)), orderBy("createdAt", "asc"));
+  const q = query(messagesCol, where("participants", "array-contains", driverName),
+    orderBy("createdAt", "desc"), limit(maxCount));
   return onSnapshot(q, (snap) => {
-    callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-  });
+    callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })).reverse());
+  }, (e) => console.error("listenMyMessages:", e.code || e.message));
 }
 
-export async function sendMessage(rideId, senderName, text) {
-  await addDoc(messagesCol, { rideId, senderName, text, createdAt: Date.now() });
+// Participants : le posteur, le preneur ou demandeur actuel, et l'expéditeur.
+export async function sendMessage(ride, senderName, text) {
+  const participants = [...new Set([ride.postedBy, ride.takenBy, ride.pendingBy, senderName].filter(Boolean))];
+  await addDoc(messagesCol, { rideId: ride.id, senderName, text, createdAt: Date.now(), participants });
 }
 
 // Réservé à l'administrateur (les règles Firestore vérifient aussi ce droit côté serveur).

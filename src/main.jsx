@@ -6,7 +6,16 @@ import "./index.css";
 
 // Vérifie et applique une nouvelle version dès qu'elle est disponible, pour qu'une
 // PWA déjà installée sur l'écran d'accueil ne reste pas bloquée sur un ancien build.
-registerSW({ immediate: true });
+// Une appli laissée ouverte toute la journée ne revérifie pas d'elle-même : on regarde
+// toutes les heures s'il y a une nouvelle version (indispensable quand les règles Firestore
+// évoluent avec l'appli — un ancien build pourrait se voir refuser ses lectures).
+registerSW({
+  immediate: true,
+  onRegisteredSW(_url, registration) {
+    if (!registration) return;
+    setInterval(() => registration.update().catch(() => {}), 60 * 60 * 1000);
+  },
+});
 
 // Thème choisi par le chauffeur ("auto" | "dark" | "light"), appliqué AVANT le premier
 // affichage pour éviter un flash de la mauvaise couleur au démarrage.

@@ -1,4 +1,4 @@
-const { onDocumentCreated, onDocumentUpdated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentUpdated, onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { setGlobalOptions } = require("firebase-functions/v2");
@@ -205,6 +205,21 @@ const refusedOf = (r) => (Array.isArray(r?.assignRefused) ? r.assignRefused
   : r?.assignStatus === "refusee" && r?.assignedTo ? [r.assignedTo] : []);
 const pendingOf = (r) => assigneesOf(r).filter((n) => !refusedOf(r).includes(n));
 
+// Qui peut lire la course (règles Firestore) : "*" = tous les chauffeurs ; course envoyée à
+// des chauffeurs choisis = le posteur et ces chauffeurs seulement. Champ tenu UNIQUEMENT par le
+// serveur (à la création et à chaque changement des chauffeurs choisis) : l'appli ne l'écrit
+// jamais, les règles le lui interdisent. Le posteur et le preneur lisent de toute façon la
+// course (règles : postedBy / takenBy), même dans la seconde où le champ n'est pas encore écrit.
+function visibleToFor(ride) {
+  const a = assigneesOf(ride);
+  return a.length ? [...new Set([ride.postedBy, ...a].filter(Boolean))] : ["*"];
+}
+function visibleToStale(ride) {
+  const want = visibleToFor(ride);
+  const have = Array.isArray(ride.visibleTo) ? ride.visibleTo : null;
+  return !have || have.length !== want.length || have.some((n, i) => n !== want[i]);
+}
+
 async function notifyAssignees(rideId, ride, names) {
   if (names.length === 0) return;
   const others = assigneesOf(ride).length - 1;
@@ -298,14 +313,20 @@ exports.notifyNewRide = onDocumentCreated(
     const snap = event.data;
     if (!snap) return;
     const ride = snap.data();
-    if (!ride || ride.status !== "disponible") return;
+    if (!ride) return;
+    const visibleTo = visibleToFor(ride);
+    if (ride.status !== "disponible") {
+      // La course a pu être effacée entre-temps (admin) : rien à faire alors.
+      await snap.ref.update({ visibleTo }).catch((e) => console.warn(`visibleTo ${event.params.rideId}:`, e.message));
+      return;
+    }
 
     // Course envoyée par le posteur à des chauffeurs choisis : pas de priorité géographique,
     // on ne prévient qu'eux. priorityDrivers vide = ouverte à tous tout de suite si le
     // posteur la publie plus tard (les règles exigent que le champ existe).
     if (assigneesOf(ride).length > 0) {
       // assignSentAt : départ du chrono des relances (sendAssignmentNudges).
-      await snap.ref.update({ priorityDrivers: [], priorityUntil: 0, assignSentAt: ride.createdAt || Date.now() });
+      await snap.ref.update({ priorityDrivers: [], priorityUntil: 0, assignSentAt: ride.createdAt || Date.now(), visibleTo });
       await notifyAssignees(event.params.rideId, ride, pendingOf(ride));
       return;
     }
@@ -324,6 +345,7 @@ exports.notifyNewRide = onDocumentCreated(
     await snap.ref.update({
       priorityDrivers: priorityNames,
       priorityUntil: (ride.createdAt || Date.now()) + PRIORITY_WINDOW_MS,
+      visibleTo,
     });
 
     const route = `${ride.depart} → ${ride.arrivee}`;
@@ -385,6 +407,8 @@ exports.notifyRideStatusChange = onDocumentUpdated(
     const before = event.data.before.data();
     const after = event.data.after.data();
     if (!after || !before) return;
+    // Chauffeurs choisis modifiés (renvoi à d'autres, publication à tous) : visibilité à jour.
+    if (visibleToStale(after)) await event.data.after.ref.update({ visibleTo: visibleToFor(after) });
     if (await handleAssignmentChange(event.params.rideId, before, after)) return;
     if (before.status === after.status) return;
 
@@ -546,12 +570,16 @@ async function sendAssignmentNudges(now = Date.now()) {
 }
 
 exports.remindUpcomingRides = onSchedule(
-  { schedule: "every 5 minutes", timeZone: "Europe/Paris", timeoutSeconds: 60 },
+  // 300 s / 512 Mo : marge pour la migration unique ci-dessous (quelques secondes en temps normal).
+  { schedule: "every 5 minutes", timeZone: "Europe/Paris", timeoutSeconds: 300, memory: "512MiB" },
   async () => {
     const sent = await sendPickupReminders();
     if (sent.length) console.log(`remindUpcomingRides: ${sent.length} rappel(s) — ${sent.join(", ")}`);
     const nudges = await sendAssignmentNudges().catch((e) => { console.error("relances:", e.message); return []; });
     if (nudges.length) console.log(`remindUpcomingRides: relances — ${nudges.join(", ")}`);
+    if (!(await migrationConfidentialiteFaite())) {
+      await runMigrationConfidentialite().catch((e) => console.error("migration confidentialité:", e.message));
+    }
   }
 );
 // Prévient l'admin à chaque nouvelle inscription de chauffeur. Déclenchée par la création
@@ -740,6 +768,117 @@ exports.routeDistance = onCall({ secrets: [ORS_API_KEY], timeoutSeconds: 20 }, a
   }
   return { km: null };
 });
+
+// --- Annuaire public des chauffeurs ---
+// La fiche profiles/{nom} contient des données personnelles (email, licence, commune,
+// société, motif de bannissement) : seuls le chauffeur et l'admin peuvent la lire. Les autres
+// chauffeurs n'ont besoin que du nom, du téléphone et de l'état du compte : c'est
+// annuaire/{nom}, recopié ici à chaque écriture de la fiche (l'appli ne l'écrit jamais).
+let adminNameCache;
+async function adminDisplayName() {
+  if (adminNameCache === undefined) {
+    try {
+      adminNameCache = (await admin.auth().getUserByEmail(ADMIN_EMAIL)).displayName || null;
+    } catch {
+      adminNameCache = null;
+    }
+  }
+  return adminNameCache;
+}
+async function annuaireEntry(name, p) {
+  return {
+    phone: p.phone || "",
+    banned: !!p.banned,
+    deleted: !!p.deleted,
+    // Calculé depuis le compte Auth de l'admin, pas depuis l'email de la fiche (modifiable).
+    admin: name === (await adminDisplayName()),
+  };
+}
+
+exports.mirrorProfile = onDocumentWritten({ document: "profiles/{name}", timeoutSeconds: 30 }, async (event) => {
+  const ref = db.collection("annuaire").doc(event.params.name);
+  const after = event.data.after;
+  if (!after || !after.exists) {
+    await ref.delete();
+    return;
+  }
+  await ref.set(await annuaireEntry(event.params.name, after.data()));
+});
+
+// Participants d'un message envoyé par une ancienne version de l'appli (sans participants).
+function messageParticipants(ride, senders) {
+  return [...new Set([ride?.postedBy, ride?.takenBy, ride?.pendingBy, ...senders].filter(Boolean))];
+}
+exports.completeMessage = onDocumentCreated({ document: "messages/{id}", timeoutSeconds: 30 }, async (event) => {
+  const m = event.data?.data();
+  if (!m || Array.isArray(m.participants)) return;
+  const ride = m.rideId ? await db.collection("rides").doc(m.rideId).get() : null;
+  await event.data.ref.update({ participants: messageParticipants(ride?.exists ? ride.data() : null, [m.senderName]) });
+});
+
+// Migration unique : remplit l'annuaire, la visibilité des courses (visibleTo) et les
+// participants des messages existants. Lancée toute seule par remindUpcomingRides (toutes les
+// 5 min) tant qu'elle n'est pas faite ; relançable par l'admin (migrerConfidentialite,
+// force: true) sans risque : chaque document n'est réécrit que s'il est incomplet.
+const MIGRATION_META = () => db.collection("meta").doc("migrations");
+async function migrationConfidentialiteFaite() {
+  const meta = await MIGRATION_META().get();
+  return !!(meta.exists && meta.data().confidentialite);
+}
+exports.migrerConfidentialite = onCall({ timeoutSeconds: 540, memory: "512MiB" }, async (request) => {
+  if (request.auth?.token?.email !== ADMIN_EMAIL) {
+    throw new HttpsError("permission-denied", "Réservé à l'administrateur.");
+  }
+  if (!request.data?.force && await migrationConfidentialiteFaite()) return { deja: true };
+  return runMigrationConfidentialite();
+});
+
+async function runMigrationConfidentialite() {
+
+  const writer = db.bulkWriter();
+  const out = { annuaire: 0, annuaireRetires: 0, courses: 0, messages: 0 };
+
+  const profilesSnap = await db.collection("profiles").get();
+  const names = new Set();
+  for (const d of profilesSnap.docs) {
+    names.add(d.id);
+    writer.set(db.collection("annuaire").doc(d.id), await annuaireEntry(d.id, d.data()));
+    out.annuaire++;
+  }
+  const annSnap = await db.collection("annuaire").get();
+  annSnap.forEach((d) => {
+    if (!names.has(d.id)) { writer.delete(d.ref); out.annuaireRetires++; }
+  });
+
+  const ridesSnap = await db.collection("rides").get();
+  const rides = new Map();
+  ridesSnap.forEach((d) => {
+    const r = d.data();
+    rides.set(d.id, r);
+    if (visibleToStale(r)) { writer.update(d.ref, { visibleTo: visibleToFor(r) }); out.courses++; }
+  });
+
+  // Participants d'une conversation : le posteur, le preneur / demandeur actuel et tous ceux
+  // qui y ont déjà écrit (un ancien preneur garde l'accès à ce qu'il a échangé).
+  const msgSnap = await db.collection("messages").get();
+  const byRide = new Map();
+  msgSnap.forEach((d) => {
+    const m = d.data();
+    if (!byRide.has(m.rideId)) byRide.set(m.rideId, []);
+    byRide.get(m.rideId).push(d);
+  });
+  for (const [rideId, docs] of byRide) {
+    const people = messageParticipants(rides.get(rideId), docs.map((d) => d.data().senderName));
+    for (const d of docs) {
+      if (!Array.isArray(d.data().participants)) { writer.update(d.ref, { participants: people }); out.messages++; }
+    }
+  }
+
+  await writer.close();
+  await MIGRATION_META().set({ confidentialite: Date.now(), confidentialiteResultat: out }, { merge: true });
+  console.log("migrerConfidentialite:", JSON.stringify(out));
+  return out;
+}
 
 // --- Synchro avec Firebase Auth ---
 // Supprimer un compte dans la console Firebase (Authentication) n'efface que le

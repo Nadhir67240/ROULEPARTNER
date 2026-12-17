@@ -46,9 +46,12 @@ plain async functions (`addRide`, `claimRide`, `listenRides`, `signUp`, `sendMes
 that `App.jsx` calls directly — there is no separate data layer/store.
 
 **Firestore collections** (all accessed via `src/firebase.js`): `rides`, `positions`
-(live driver GPS, keyed by driver name), `profiles` (keyed by driver display name),
-`messages` (per-ride chat), `licenses` (taxi license numbers reserved as doc IDs to enforce
-uniqueness at signup), `fcmTokens`, `driverGroups` (each driver's private named groups of
+(live driver GPS, keyed by driver name), `profiles` (keyed by driver display name; personal
+data — email, licence, commune, company, ban reason), `annuaire` (public directory mirrored from
+`profiles` by the `mirrorProfile` function: `{ phone, banned, deleted, admin }`, never written by
+the app), `messages` (per-ride chat, each with `participants`), `licenses` (taxi license
+numbers reserved as doc IDs to enforce uniqueness at signup), `meta` (server-only: migration
+flags), `fcmTokens`, `driverGroups` (each driver's private named groups of
 drivers, `{ groups: [{ id, name, members }] }`, readable only by its owner; managed in Compte →
 "Mes groupes de chauffeurs", used as shortcuts in
 the "Envoyer à" picker). Driver **display name**, not UID, is used as the primary
@@ -60,6 +63,24 @@ verified identical to the repo file on 2026-09-29. `scripts/test-regles.mjs` tes
 rules against the emulators (`firebase emulators:start --config firebase.sim.json --only
 auth,firestore --project demo-roulepartner`). Rule changes must stay in sync with the ride
 writes in `src/firebase.js` / `src/App.jsx` (e.g. `pendingAt` server timestamp on claims).
+Composite indexes live in `firestore.indexes.json` (deploy with `--only firestore:indexes` and
+wait until they are built before shipping a client that needs them).
+
+**Privacy model (lot B, 2026-12-17).** A Firestore rule cannot hide single fields, so private data
+is split by document: non-admin clients read `annuaire` + their own `profiles` doc
+(`listenProfiles`), messages via `participants array-contains me` (`listenMessages`,
+`listenMyMessages`; `sendMessage` sets participants = poster, taker/requester, sender), and rides
+via `visibleTo` (`listenRides`: `"*"` = public, else poster + assignees). `visibleTo` is written
+**only by the server** (`notifyNewRide` on create, `notifyRideStatusChange` when assignees change);
+`completeMessage` adds participants to messages from old app versions; `migrerConfidentialite`
+(run automatically by `remindUpcomingRides` until `meta/migrations.confidentialite` is set)
+backfilled existing data. Rollout is in two steps so old cached PWAs keep working: `firestore.rules`
+is step 1 (data still readable by all verified drivers, plus `annuaire`); `firestore.etape2.rules`
+is the locked-down step 2 (profiles/licenses owner+admin, messages participants, rides
+`canReadRide`), to be copied over `firestore.rules` and deployed once every phone runs the new app
+(the app now checks for updates hourly, `src/main.jsx`). `scripts/test-confidentialite.mjs` tests
+both steps against the emulators (start them fresh: the emulator runs functions one at a time and
+`notifyNewRide` holds 30 s per public ride).
 
 **Priority dispatch is computed server-side only** (since 2026-12-17):
 `functions/index.js` (`PRIORITY_RADIUS_KM`, `PRIORITY_MAX_DRIVERS`, `computePriorityDrivers()`,
@@ -91,7 +112,8 @@ via `claimRide`'s Firestore transaction to avoid double-claims) → `prise` → 
 use a single `assignedTo` + `assignStatus: "refusee"`, still read via `rideAssignees()` /
 `rideAssignRefused()` in `src/firebase.js` and `assigneesOf()` / `refusedOf()` in
 `functions/index.js`): hidden client-side from everyone but the poster, the assignees who haven't
-refused (while `disponible`) and the taker (Firestore reads stay open to all verified drivers). No
+refused (while `disponible`) and the taker, and readable only by the poster, assignees, taker and
+admin once `firestore.etape2.rules` is live (`visibleTo`, see "Privacy model"). No
 priority window (`notifyNewRide` writes `priorityDrivers: []` and notifies only the assignees);
 `isClaim` refuses them. The first assignee to accept gets it (straight to `prise`; rules require
 `disponible`); a refusal or release appends the driver to `assignRefused`. When none are left, it is

@@ -235,6 +235,13 @@ service cloud.firestore {
         && request.resource.data.email == request.auth.token.email;
     }
 
+    // Annuaire public (nom, téléphone, compte banni / supprimé, admin) : recopié des fiches
+    // par la Cloud Function mirrorProfile, jamais écrit par l'appli.
+    match /annuaire/{name} {
+      allow read: if isVerified();
+      allow write: if false;
+    }
+
     match /messages/{messageId} {
       allow read: if isVerified();
       allow create: if isAdmin() || (isVerified() && !isBanned() && request.resource.data.senderName == request.auth.token.name);

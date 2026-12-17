@@ -12,7 +12,7 @@ import {
   listenRides, listenMyRides, addRide, updateRide, deleteRide, archiveRide, restoreRide, claimRide, getRideAttachment, getRidePatient, migrateRidePatient, rideLeaksPatient,
   listenPositions, setDriverPosition, clearDriverPosition,
   listenProfiles, setDriverPhone,
-  listenMessages, sendMessage, listenMessagesForRides,
+  listenMessages, sendMessage, listenMyMessages,
   requestEmailChange, updateProfileFields, changeDriverLicense,
   setDriverBanned, deleteDriverAccount, restoreDriverAccount, registerFcmToken, backfillProfileEmails, assignProfileEmail, syncDriversWithAuth, ensureOwnProfile,
   isAssignedRide, rideAssignees, rideAssignRefused, rideAssigneesPending, refuseAssignedRide, releaseAssignedRide, sendRideToDrivers, listenMyGroups, saveMyGroups,
@@ -284,7 +284,7 @@ export default function App() {
 
   useEffect(() => {
     if (!chatRideId) return;
-    const unsub = listenMessages(chatRideId, setChatMessages);
+    const unsub = listenMessages(chatRideId, driverName, setChatMessages);
     markRideRead(chatRideId);
     return () => unsub();
   }, [chatRideId]);
@@ -371,7 +371,9 @@ export default function App() {
     if (!text || !chatRideId) return;
     if (typeof preset !== "string") setChatInput("");
     try {
-      await sendMessage(chatRideId, driverName, text);
+      const ride = rides.find((r) => r.id === chatRideId) || myRides.find((r) => r.id === chatRideId);
+      if (!ride) throw new Error("ride_unknown");
+      await sendMessage(ride, driverName, text);
     } catch (e) {
       if (typeof preset !== "string") setChatInput(text);
       setError("Échec de l'envoi du message.");
@@ -1106,7 +1108,7 @@ export default function App() {
         allRefused: isAssignedRide(r) && rideAssigneesPending(r).length === 0 }]));
       firstLoad.current = false;
       setRides(newRides);
-    });
+    }, { driverName, isAdmin });
     const unsubProfiles = listenProfiles((newProfiles) => {
       if (!firstProfilesLoad.current && isAdmin) {
         Object.keys(newProfiles).forEach((name) => {
@@ -1128,12 +1130,12 @@ export default function App() {
       knownProfileNames.current = new Set(Object.keys(newProfiles));
       firstProfilesLoad.current = false;
       setProfiles(newProfiles);
-    });
+    }, { driverName, isAdmin });
     return () => {
       unsubRides();
       unsubProfiles();
     };
-  }, [driverName]);
+  }, [driverName, isAdmin]);
 
   // Positions des autres chauffeurs : écoutées seulement quand l'écran en a besoin (carte,
   // choix des chauffeurs à qui envoyer une course) et, pour l'admin, en permanence (compteur
@@ -1149,29 +1151,11 @@ export default function App() {
     return listenPositions(setPositions, { freshMs: isAdmin ? null : POSITION_FRESH_MS });
   }, [needPositions, isAdmin]);
 
-  // Liste des courses où je suis impliqué (posteur, preneur, ou en attente) —
-  // sert à récupérer tous les messages qui me concernent, tous fils confondus.
-  const myRideIdsKey = useMemo(() => {
-    const ids = rides
-      .filter((r) => r.postedBy === driverName || r.takenBy === driverName || r.pendingBy === driverName)
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 30)
-      .map((r) => r.id);
-    return ids.join(",");
-  }, [rides, driverName]);
-
+  // Tous les messages qui me concernent, tous fils confondus (je fais partie des
+  // participants du message : voir sendMessage).
   useEffect(() => {
     if (!driverName) return;
-    const ids = myRideIdsKey ? myRideIdsKey.split(",") : [];
-    if (ids.length === 0) {
-      // Pas encore de course connue (ex: juste après connexion, avant que /rides
-      // se charge) — on ne touche pas au suivi "premier chargement" tant qu'on
-      // n'a pas de vraies données, sinon les prochains vrais messages seraient
-      // à tort traités comme "nouveaux" et renotifiés même s'ils sont déjà lus.
-      setAllMyMessages([]);
-      return;
-    }
-    const unsub = listenMessagesForRides(ids, (msgs) => {
+    const unsub = listenMyMessages(driverName, (msgs) => {
       if (!firstMessagesLoad.current) {
         msgs.forEach((m) => {
           if (!knownMessageIds.current.has(m.id) && m.senderName !== driverName) {
@@ -1184,7 +1168,7 @@ export default function App() {
       setAllMyMessages(msgs);
     });
     return () => unsub();
-  }, [myRideIdsKey, driverName]);
+  }, [driverName]);
 
   // Si l'admin bannit ce chauffeur, on le déconnecte immédiatement, même en pleine session.
   useEffect(() => {
@@ -2291,7 +2275,7 @@ export default function App() {
     });
     return Object.entries(byRide)
       .map(([rideId, msgs]) => {
-        const ride = rides.find((r) => r.id === rideId);
+        const ride = rides.find((r) => r.id === rideId) || myRides.find((r) => r.id === rideId);
         const last = msgs[msgs.length - 1];
         const lastRead = lastReadByRide[rideId] || 0;
         const unread = msgs.filter((m) => m.senderName !== driverName && m.createdAt > lastRead).length;
@@ -2300,9 +2284,9 @@ export default function App() {
           : "?";
         return { rideId, ride, last, unread, otherParty };
       })
-      .filter((c) => c.last)
+      .filter((c) => c.last && c.ride) // conversation d'une course qui n'existe plus : masquée
       .sort((a, b) => b.last.createdAt - a.last.createdAt);
-  }, [allMyMessages, rides, lastReadByRide, driverName]);
+  }, [allMyMessages, rides, myRides, lastReadByRide, driverName]);
 
   const totalUnreadMessages = conversations.reduce((sum, c) => sum + c.unread, 0);
 
@@ -4988,7 +4972,7 @@ export default function App() {
             )}
 
             {accountSubPanel === "support" && (() => {
-              const adminEntry = Object.entries(profiles).find(([, p]) => p.email === ADMIN_EMAIL);
+              const adminEntry = Object.entries(profiles).find(([, p]) => p.admin || p.email === ADMIN_EMAIL);
               const adminPhone = adminEntry?.[1]?.phone || null;
               const mailSubject = encodeURIComponent("Réclamation / support RoulePartner");
               const mailBody = encodeURIComponent(`Chauffeur : ${driverName}\n\nDécris ton problème ici :\n`);
